@@ -1,129 +1,73 @@
 import { action } from "./_generated/server";
 import { internal } from "./_generated/api";
+import { v } from "convex/values";
+import { fetchAllKinds, getChannelId } from "./youtubeApi";
 
-function getUploadsPlaylistId(channelId: string): string {
-  return "UULF" + channelId.slice(2);
-}
+const INSERT_BATCH_SIZE = 100;
 
-type YouTubeItem = {
-  snippet: {
-    resourceId: { videoId: string };
-    title: string;
-    publishedAt: string;
-    thumbnails: {
-      maxres?: { url: string };
-      high?: { url: string };
-      medium?: { url: string };
-    };
-  };
-};
-
-type YouTubeResponse = {
-  items?: YouTubeItem[];
-  nextPageToken?: string;
+/**
+ * Canonical backfill: walk both uploads playlists (long-form + Shorts), import
+ * everything we're missing, tag legacy rows, then rebuild the drought history
+ * from the complete long-form list.
+ *
+ * Safe to re-run — inserts are keyed on videoId and the drought rebuild is
+ * derived entirely from the video table.
+ */
+type BackfillResult = {
+  totalFetched: number;
+  shortsFetched: number;
+  videosAdded: number;
+  videosTagged: number;
+  longFormVideos: number;
+  added: number;
+  removed: number;
+  total: number;
 };
 
 export const seedHistoricalVideos = action({
-  args: {},
-  handler: async (ctx) => {
+  args: { maxPages: v.optional(v.number()) },
+  handler: async (ctx, { maxPages }): Promise<BackfillResult> => {
     const apiKey = process.env.YOUTUBE_API_KEY;
-    const channelId = process.env.THEO_CHANNEL_ID ?? "UCbRP3c757lWg9M-U7TyEkXA";
-
     if (!apiKey) throw new Error("YOUTUBE_API_KEY not set");
 
-    const playlistId = getUploadsPlaylistId(channelId);
+    const fetched = await fetchAllKinds(apiKey, getChannelId(), {
+      pageSize: 50,
+      maxPages: maxPages ?? 100,
+    });
 
-    // Fetch up to 100 videos (2 pages of 50)
-    const fetched: Array<{
-      videoId: string;
-      title: string;
-      publishedAt: number;
-      thumbnailUrl: string;
-    }> = [];
-
-    let pageToken: string | undefined;
-
-    for (let page = 0; page < 2; page++) {
-      const url = new URL("https://www.googleapis.com/youtube/v3/playlistItems");
-      url.searchParams.set("part", "snippet");
-      url.searchParams.set("playlistId", playlistId);
-      url.searchParams.set("maxResults", "50");
-      url.searchParams.set("key", apiKey);
-      if (pageToken) url.searchParams.set("pageToken", pageToken);
-
-      const res = await fetch(url.toString());
-      if (!res.ok) throw new Error(`YouTube API error: ${res.status} ${res.statusText}`);
-
-      const data = (await res.json()) as YouTubeResponse;
-
-      for (const item of data.items ?? []) {
-        const { snippet } = item;
-        const thumbnailUrl =
-          snippet.thumbnails.maxres?.url ??
-          snippet.thumbnails.high?.url ??
-          snippet.thumbnails.medium?.url ??
-          `https://i.ytimg.com/vi/${snippet.resourceId.videoId}/maxresdefault.jpg`;
-
-        fetched.push({
-          videoId: snippet.resourceId.videoId,
-          title: snippet.title,
-          publishedAt: new Date(snippet.publishedAt).getTime(),
-          thumbnailUrl,
-        });
-      }
-
-      if (!data.nextPageToken) break;
-      pageToken = data.nextPageToken;
-    }
-
-    // Get existing video IDs for dedup
-    const existing = await ctx.runQuery(internal.videos.getAllVideoIds);
-    const existingIds = new Set(existing.map((vid) => vid.videoId));
-
-    // Insert new videos
     let videosAdded = 0;
-    for (const video of fetched) {
-      if (!existingIds.has(video.videoId)) {
-        await ctx.runMutation(internal.videos.insertVideo, {
-          videoId: video.videoId,
-          title: video.title,
-          publishedAt: video.publishedAt,
-          thumbnailUrl: video.thumbnailUrl,
-        });
-        videosAdded++;
-      }
+    for (let i = 0; i < fetched.length; i += INSERT_BATCH_SIZE) {
+      videosAdded += await ctx.runMutation(internal.videos.bulkInsertVideos, {
+        videos: fetched.slice(i, i + INSERT_BATCH_SIZE),
+      });
     }
 
-    // Get all videos sorted asc to compute droughts
-    const allVideos = await ctx.runQuery(internal.videos.getAllVideosSorted);
+    // Tag pre-Shorts rows so the kind index covers the whole table.
+    let tagged = 0;
+    while (true) {
+      const { patched } = await ctx.runMutation(
+        internal.videos.backfillVideoKind,
+        {},
+      );
+      tagged += patched;
+      if (patched === 0) break;
+    }
 
-    // Get existing drought pairs for dedup
-    const existingDroughts = await ctx.runQuery(internal.videos.getAllDroughtPairs);
-    const droughtSet = new Set(
-      existingDroughts.map((d) => `${d.startVideoId}:${d.endVideoId}`)
+    const droughts = await ctx.runMutation(internal.videos.rebuildDroughts, {});
+
+    const shortsFetched = fetched.filter((f) => f.kind === "short").length;
+    console.info(
+      `Backfill: ${fetched.length} fetched (${shortsFetched} shorts), ` +
+        `${videosAdded} new, ${tagged} tagged, ` +
+        `droughts ${droughts.added} added / ${droughts.removed} removed`,
     );
-
-    // Insert missing droughts between consecutive videos
-    let droughtsAdded = 0;
-    for (let i = 0; i < allVideos.length - 1; i++) {
-      const a = allVideos[i];
-      const b = allVideos[i + 1];
-      const key = `${a.videoId}:${b.videoId}`;
-      if (!droughtSet.has(key)) {
-        await ctx.runMutation(internal.videos.insertDrought, {
-          startVideoId: a.videoId,
-          endVideoId: b.videoId,
-          startTime: a.publishedAt,
-          endTime: b.publishedAt,
-        });
-        droughtsAdded++;
-      }
-    }
 
     return {
       totalFetched: fetched.length,
+      shortsFetched,
       videosAdded,
-      droughtsAdded,
+      videosTagged: tagged,
+      ...droughts,
     };
   },
 });

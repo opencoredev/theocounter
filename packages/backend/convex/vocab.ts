@@ -159,6 +159,16 @@ async function scheduleRankRefreshIfNeeded(
 const BATCH_SIZE = 10;
 const WORD_BATCH_SIZE = 500;
 
+// Delay before each retry of a video whose captions weren't available.
+// Running out of entries means we stop retrying that video.
+const TRANSCRIPT_BACKOFF_MS = [
+  5 * 60_000, // 5 min — auto-captions usually land shortly after upload
+  30 * 60_000,
+  2 * 60 * 60_000,
+  12 * 60 * 60_000,
+  24 * 60 * 60_000,
+];
+
 // ============================================================
 // HELPERS
 // ============================================================
@@ -452,21 +462,38 @@ export const getTopWordsSimple = query({
 // ============================================================
 
 export const listUnprocessedVideos = query({
-  args: { limit: v.optional(v.number()) },
-  handler: async (ctx, { limit }) => {
+  args: {
+    limit: v.optional(v.number()),
+    // YouTube blocks datacenter IPs, so videos the cloud pipeline gave up on
+    // are usually fetchable from a residential connection. This lets the local
+    // scraper pick those back up.
+    includeFailed: v.optional(v.boolean()),
+  },
+  handler: async (ctx, { limit, includeFailed }) => {
     const allVideos = await ctx.db.query("videos").collect();
+    const max = limit ?? 50;
     const result: Array<{ videoId: string; title: string }> = [];
+    const retryable: Array<{ videoId: string; title: string }> = [];
+
     for (const video of allVideos) {
-      if (result.length >= (limit ?? 50)) break;
       const transcript = await ctx.db
         .query("transcripts")
         .withIndex("by_videoId", (q) => q.eq("videoId", video.videoId))
         .first();
+
       if (!transcript) {
         result.push({ videoId: video.videoId, title: video.title });
+        if (result.length >= max) break;
+        continue;
+      }
+
+      if (transcript.status === "success") continue;
+      if (transcript.status === "pending" || includeFailed) {
+        retryable.push({ videoId: video.videoId, title: video.title });
       }
     }
-    return result;
+
+    return [...result, ...retryable].slice(0, max);
   },
 });
 
@@ -487,6 +514,13 @@ export const ingestTranscript = mutation({
       .first();
     if (existing) {
       if (existing.status === "success" || args.status !== "success") {
+        // Still record the attempt so the backoff advances.
+        if (existing.status !== "success" && args.status !== "success") {
+          await ctx.db.patch(existing._id, {
+            attempts: (existing.attempts ?? 0) + 1,
+            processedAt: Date.now(),
+          });
+        }
         return { skipped: true };
       }
       // Overwrite a failed/no_captions record with a successful one
@@ -525,13 +559,14 @@ export const ingestTranscript = mutation({
       }
     }
 
-    // Incremental meta update
+    // Incremental meta update. `existing` was a non-success record we just
+    // replaced, so it was already counted as processed — don't count it twice.
     const meta = await ctx.db.query("vocabMeta").first();
     if (meta) {
       await ctx.db.patch(meta._id, {
         totalUniqueWords: meta.totalUniqueWords + newWords,
         totalWordOccurrences: meta.totalWordOccurrences + totalOccurrences,
-        totalVideosProcessed: meta.totalVideosProcessed + 1,
+        totalVideosProcessed: meta.totalVideosProcessed + (existing ? 0 : 1),
         totalVideosWithTranscripts:
           meta.totalVideosWithTranscripts +
           (args.status === "success" ? 1 : 0),
@@ -555,16 +590,35 @@ export const getUnprocessedVideos = internalQuery({
   args: { limit: v.number() },
   handler: async (ctx, { limit }) => {
     const allVideos = await ctx.db.query("videos").collect();
-    const result = [];
+    const now = Date.now();
+
+    // Videos we've never looked at go first. Retries are only picked up once
+    // their backoff has elapsed — otherwise a handful of caption-less videos
+    // sit at the head of the queue forever and nothing behind them ever runs.
+    const fresh = [];
+    const retries = [];
+
     for (const video of allVideos) {
-      if (result.length >= limit) break;
       const transcript = await ctx.db
         .query("transcripts")
         .withIndex("by_videoId", (q) => q.eq("videoId", video.videoId))
         .first();
-      if (!transcript) result.push(video);
+
+      if (!transcript) {
+        fresh.push(video);
+        if (fresh.length >= limit) break;
+        continue;
+      }
+
+      if (
+        transcript.status === "pending" &&
+        (transcript.nextAttemptAt ?? 0) <= now
+      ) {
+        retries.push(video);
+      }
     }
-    return result;
+
+    return [...fresh, ...retries].slice(0, limit);
   },
 });
 
@@ -583,12 +637,54 @@ export const saveTranscript = internalMutation({
       .query("transcripts")
       .withIndex("by_videoId", (q) => q.eq("videoId", args.videoId))
       .first();
-    if (existing) return;
+
+    // A success supersedes an earlier pending/no_captions record.
+    if (existing) {
+      if (existing.status === "success" || args.status !== "success") return;
+      await ctx.db.delete(existing._id);
+    }
+
     await ctx.db.insert("transcripts", {
       videoId: args.videoId,
       status: args.status,
       processedAt: Date.now(),
     });
+  },
+});
+
+/**
+ * Record a failed transcript fetch with exponential backoff. Captions usually
+ * appear a few minutes after upload, but some videos never get them — so we
+ * retry on a widening schedule and eventually stop instead of re-fetching the
+ * same dead videos on every cron run.
+ */
+export const recordTranscriptAttempt = internalMutation({
+  args: { videoId: v.string() },
+  handler: async (ctx, { videoId }) => {
+    const existing = await ctx.db
+      .query("transcripts")
+      .withIndex("by_videoId", (q) => q.eq("videoId", videoId))
+      .first();
+
+    if (existing?.status === "success") return;
+
+    const attempts = (existing?.attempts ?? 0) + 1;
+    const exhausted = attempts >= TRANSCRIPT_BACKOFF_MS.length;
+    const fields = {
+      videoId,
+      status: exhausted ? "no_captions" : "pending",
+      processedAt: Date.now(),
+      attempts,
+      nextAttemptAt: exhausted
+        ? undefined
+        : Date.now() + TRANSCRIPT_BACKOFF_MS[attempts - 1],
+    };
+
+    if (existing) {
+      await ctx.db.patch(existing._id, fields);
+    } else {
+      await ctx.db.insert("transcripts", fields);
+    }
   },
 });
 
@@ -634,71 +730,50 @@ export const refreshVocabMeta = internalMutation({
   handler: async (ctx, args) => {
     const existing = await ctx.db.query("vocabMeta").first();
 
-    if (existing && args.incrementWords === undefined) {
-      const [videos, transcripts, vocabWords] = await Promise.all([
-        ctx.db.query("videos").collect(),
-        ctx.db.query("transcripts").collect(),
-        ctx.db.query("vocabWords").collect(),
-      ]);
+    // Video/transcript counts are always recomputed — both tables are small
+    // and bounded. Word totals are only ever adjusted by increment, because
+    // vocabWords is far larger than a single transaction may read.
+    const [videos, transcripts] = await Promise.all([
+      ctx.db.query("videos").collect(),
+      ctx.db.query("transcripts").collect(),
+    ]);
 
-      const uniqueVideoIds = new Set(videos.map((video) => video.videoId));
-      const processedVideoIds = new Set<string>();
-      const transcriptVideoIds = new Set<string>();
+    const uniqueVideoIds = new Set(videos.map((video) => video.videoId));
+    const processedVideoIds = new Set<string>();
+    const transcriptVideoIds = new Set<string>();
 
-      for (const transcript of transcripts) {
-        if (!uniqueVideoIds.has(transcript.videoId)) {
-          continue;
-        }
+    for (const transcript of transcripts) {
+      if (!uniqueVideoIds.has(transcript.videoId)) continue;
+      // "pending" means we're still retrying, so it isn't processed yet.
+      if (transcript.status === "pending") continue;
 
-        processedVideoIds.add(transcript.videoId);
-        if (transcript.status === "success") {
-          transcriptVideoIds.add(transcript.videoId);
-        }
+      processedVideoIds.add(transcript.videoId);
+      if (transcript.status === "success") {
+        transcriptVideoIds.add(transcript.videoId);
       }
-
-      let totalWordOccurrences = 0;
-      for (const word of vocabWords) {
-        totalWordOccurrences += word.totalCount;
-      }
-
-      await ctx.db.patch(existing._id, {
-        totalChannelVideos: uniqueVideoIds.size,
-        totalVideosProcessed: processedVideoIds.size,
-        totalVideosWithTranscripts: transcriptVideoIds.size,
-        totalUniqueWords: vocabWords.length,
-        totalWordOccurrences,
-        lastUpdatedAt: Date.now(),
-      });
-      return;
     }
 
-    if (existing && args.incrementWords !== undefined) {
-      // Incremental update
-      await ctx.db.patch(existing._id, {
-        totalUniqueWords:
-          existing.totalUniqueWords + (args.incrementWords ?? 0),
-        totalWordOccurrences:
-          existing.totalWordOccurrences + (args.incrementOccurrences ?? 0),
-        totalVideosProcessed:
-          existing.totalVideosProcessed + (args.incrementProcessed ?? 0),
-        totalVideosWithTranscripts:
-          existing.totalVideosWithTranscripts +
-          (args.incrementWithTranscripts ?? 0),
-        lastUpdatedAt: Date.now(),
-      });
-      return;
-    }
-
-    // Initial creation - use lightweight counts
-    const totalVideos = (await ctx.db.query("videos").collect()).length;
-
-    await ctx.db.insert("vocabMeta", {
-      totalChannelVideos: totalVideos,
-      totalVideosProcessed: 0,
-      totalVideosWithTranscripts: 0,
-      totalUniqueWords: 0,
-      totalWordOccurrences: 0,
+    const counts = {
+      totalChannelVideos: uniqueVideoIds.size,
+      totalVideosProcessed: processedVideoIds.size,
+      totalVideosWithTranscripts: transcriptVideoIds.size,
       lastUpdatedAt: Date.now(),
+    };
+
+    if (!existing) {
+      await ctx.db.insert("vocabMeta", {
+        ...counts,
+        totalUniqueWords: args.incrementWords ?? 0,
+        totalWordOccurrences: args.incrementOccurrences ?? 0,
+      });
+      return;
+    }
+
+    await ctx.db.patch(existing._id, {
+      ...counts,
+      totalUniqueWords: existing.totalUniqueWords + (args.incrementWords ?? 0),
+      totalWordOccurrences:
+        existing.totalWordOccurrences + (args.incrementOccurrences ?? 0),
     });
   },
 });
@@ -749,33 +824,6 @@ export const markRankRefreshComplete = internalMutation({
   },
 });
 
-export const bulkInsertVideos = internalMutation({
-  args: {
-    videos: v.array(
-      v.object({
-        videoId: v.string(),
-        title: v.string(),
-        publishedAt: v.number(),
-        thumbnailUrl: v.string(),
-      }),
-    ),
-  },
-  handler: async (ctx, { videos }) => {
-    let inserted = 0;
-    for (const video of videos) {
-      const existing = await ctx.db
-        .query("videos")
-        .withIndex("by_videoId", (q) => q.eq("videoId", video.videoId))
-        .first();
-      if (!existing) {
-        await ctx.db.insert("videos", { ...video, detectedAt: Date.now() });
-        inserted++;
-      }
-    }
-    return inserted;
-  },
-});
-
 // ============================================================
 // ACTIONS (INTERNAL)
 // ============================================================
@@ -819,14 +867,19 @@ export const processUnprocessedVideos = internalAction({
             `✓ "${video.title}" — ${wordCounts.size} unique words`,
           );
         } else {
-          // Don't mark as no_captions — captions may not be generated yet.
-          // The cron will retry on the next run.
+          // Captions may simply not be generated yet, so schedule a retry
+          // rather than writing this video off.
+          await ctx.runMutation(internal.vocab.recordTranscriptAttempt, {
+            videoId: video.videoId,
+          });
           console.info(`✗ No captions yet for "${video.title}" — will retry`);
         }
 
         await new Promise((resolve) => setTimeout(resolve, 1500));
       } catch (err) {
-        // Don't mark as failed — will retry on next cron run
+        await ctx.runMutation(internal.vocab.recordTranscriptAttempt, {
+          videoId: video.videoId,
+        });
         console.error(`Error processing ${video.videoId} — will retry:`, err);
       }
     }
@@ -857,76 +910,3 @@ export const refreshVocabRanks = internalAction({
     await ctx.runMutation(internal.vocab.markRankRefreshComplete, {});
   },
 });
-
-export const backfillAllChannelVideos = internalAction({
-  handler: async (ctx) => {
-    const apiKey = process.env.YOUTUBE_API_KEY;
-    const channelId =
-      process.env.THEO_CHANNEL_ID ?? "UCbRP3c757lWg9M-U7TyEkXA";
-
-    if (!apiKey) {
-      console.error("YOUTUBE_API_KEY not set");
-      return;
-    }
-
-    const playlistId = "UULF" + channelId.slice(2);
-    let nextPageToken: string | undefined;
-    let totalFetched = 0;
-    let totalInserted = 0;
-
-    do {
-      const url = `https://www.googleapis.com/youtube/v3/playlistItems?part=snippet&playlistId=${playlistId}&maxResults=50${nextPageToken ? `&pageToken=${nextPageToken}` : ""}&key=${apiKey}`;
-
-      const res = await fetch(url);
-      if (!res.ok) {
-        console.error(`YouTube API error: ${res.status}`);
-        break;
-      }
-
-      const data = (await res.json()) as {
-        items?: Array<{
-          snippet: {
-            resourceId: { videoId: string };
-            title: string;
-            publishedAt: string;
-            thumbnails: {
-              maxres?: { url: string };
-              high?: { url: string };
-              medium?: { url: string };
-            };
-          };
-        }>;
-        nextPageToken?: string;
-      };
-
-      const videos = (data.items ?? []).map((item) => ({
-        videoId: item.snippet.resourceId.videoId,
-        title: item.snippet.title,
-        publishedAt: new Date(item.snippet.publishedAt).getTime(),
-        thumbnailUrl:
-          item.snippet.thumbnails?.maxres?.url ??
-          item.snippet.thumbnails?.high?.url ??
-          item.snippet.thumbnails?.medium?.url ??
-          "",
-      }));
-
-      const inserted = await ctx.runMutation(
-        internal.vocab.bulkInsertVideos,
-        { videos },
-      );
-
-      totalFetched += videos.length;
-      totalInserted += inserted as number;
-      nextPageToken = data.nextPageToken;
-
-      console.info(
-        `Fetched page: ${videos.length} videos (${totalFetched} total, ${totalInserted} new)`,
-      );
-    } while (nextPageToken);
-
-    console.info(
-      `Backfill complete: ${totalFetched} videos fetched, ${totalInserted} new`,
-    );
-
-  },
-}); 1775240173

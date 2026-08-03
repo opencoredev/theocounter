@@ -8,9 +8,13 @@ export default defineSchema({
     publishedAt: v.number(),
     thumbnailUrl: v.string(),
     detectedAt: v.number(),
+    // Absent on rows written before shorts were tracked; those are all
+    // long-form, so treat a missing kind as "long".
+    kind: v.optional(v.union(v.literal("long"), v.literal("short"))),
   })
     .index("by_publishedAt", ["publishedAt"])
-    .index("by_videoId", ["videoId"]),
+    .index("by_videoId", ["videoId"])
+    .index("by_kind_publishedAt", ["kind", "publishedAt"]),
 
   droughts: defineTable({
     startVideoId: v.string(),
@@ -44,6 +48,11 @@ export default defineSchema({
     text: v.optional(v.string()),
     status: v.string(),
     processedAt: v.number(),
+    // Retry bookkeeping for videos whose captions aren't available yet.
+    // Without a backoff, caption-less videos are retried on every cron run
+    // and starve everything behind them in the queue.
+    attempts: v.optional(v.number()),
+    nextAttemptAt: v.optional(v.number()),
   }).index("by_videoId", ["videoId"]),
 
   vocabWords: defineTable({

@@ -18,6 +18,7 @@ import type * as testing from "../testing.js";
 import type * as videos from "../videos.js";
 import type * as vocab from "../vocab.js";
 import type * as youtube from "../youtube.js";
+import type * as youtubeApi from "../youtubeApi.js";
 
 import type {
   ApiFromModules,
@@ -36,6 +37,7 @@ declare const fullApi: ApiFromModules<{
   videos: typeof videos;
   vocab: typeof vocab;
   youtube: typeof youtube;
+  youtubeApi: typeof youtubeApi;
 }>;
 
 /**
