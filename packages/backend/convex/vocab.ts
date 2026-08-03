@@ -129,6 +129,11 @@ const SEARCH_RESULT_LIMIT = 50;
 const SEARCH_CANDIDATE_LIMIT = 200;
 const RANK_BATCH_SIZE = 500;
 const RANK_REFRESH_DEBOUNCE_MS = 60_000;
+// A refresh rewrites the rank of every word, so during a bulk import it
+// collides with the ingests that keep re-triggering it. Ranks are only a
+// display ordering — letting them settle for a few minutes after the last
+// refresh costs nothing and keeps the two out of each other's way.
+const RANK_REFRESH_MIN_INTERVAL_MS = 10 * 60_000;
 
 type RankRefreshBatchResult = {
   continueCursor: string;
@@ -142,9 +147,18 @@ async function scheduleRankRefreshIfNeeded(
   const meta = await ctx.db.query("vocabMeta").first();
   const now = Date.now();
 
+  // Already queued.
   if (
     meta?.rankRefreshQueuedAt !== undefined &&
     meta.rankRefreshQueuedAt > now - RANK_REFRESH_DEBOUNCE_MS
+  ) {
+    return;
+  }
+
+  // Ranked recently enough.
+  if (
+    meta?.lastRankedAt !== undefined &&
+    meta.lastRankedAt > now - RANK_REFRESH_MIN_INTERVAL_MS
   ) {
     return;
   }
