@@ -8,7 +8,11 @@
  *   bun scripts/fetch-transcripts.ts 200       # Process 200 videos
  */
 
-const limit = parseInt(process.argv[2] || "50");
+const args = process.argv.slice(2);
+// YouTube blocks datacenter IPs, so anything the cloud pipeline marked
+// no_captions is usually still fetchable from here.
+const retryFailed = args.includes("--retry-failed");
+const limit = parseInt(args.find((a) => !a.startsWith("--")) || "50");
 const CONVEX_URL =
   process.env.CONVEX_URL ?? "https://amiable-marmot-44.convex.cloud";
 
@@ -159,7 +163,7 @@ async function convexQuery(fn: string, args: object) {
   return json.value;
 }
 
-async function convexMutation(fn: string, args: object) {
+async function convexMutation(fn: string, args: object, attempt = 1) {
   const res = await fetch(`${CONVEX_URL}/api/mutation`, {
     method: "POST",
     headers: CONVEX_HEADERS,
@@ -167,11 +171,25 @@ async function convexMutation(fn: string, args: object) {
   });
   if (!res.ok) {
     const text = await res.text();
+    // Every ingest touches the single vocabMeta row, so it contends with the
+    // rank refresh running in the background. Those conflicts are transient.
+    const retryable =
+      text.includes("OptimisticConcurrencyControlFailure") || res.status >= 500;
+    if (retryable && attempt < 6) {
+      await new Promise((r) => setTimeout(r, 250 * 2 ** attempt));
+      return convexMutation(fn, args, attempt + 1);
+    }
     throw new Error(`Convex mutation ${fn} failed (${res.status}): ${text}`);
   }
-  const json = await res.json() as { status: string };
+  const json = await res.json() as {
+    status: string;
+    errorMessage?: string;
+    errorData?: unknown;
+  };
   if (json.status !== "success") {
-    throw new Error(`Convex mutation ${fn} returned status: ${json.status}`);
+    throw new Error(
+      `Convex mutation ${fn} returned status: ${json.status} — ${json.errorMessage ?? JSON.stringify(json)}`,
+    );
   }
 }
 
@@ -181,6 +199,7 @@ console.log(`Fetching up to ${limit} unprocessed videos...\n`);
 
 const unprocessed = (await convexQuery("vocab:listUnprocessedVideos", {
   limit,
+  includeFailed: retryFailed,
 })) as Array<{ videoId: string; title: string }>;
 
 if (unprocessed.length === 0) {
@@ -192,6 +211,7 @@ console.log(`Found ${unprocessed.length} unprocessed videos\n`);
 
 let success = 0;
 let noCaption = 0;
+let failed = 0;
 
 for (let i = 0; i < unprocessed.length; i++) {
   const video = unprocessed[i];
@@ -199,27 +219,36 @@ for (let i = 0; i < unprocessed.length; i++) {
 
   const text = await fetchTranscript(video.videoId);
 
-  if (text) {
-    const wordCounts = processWords(text);
+  // One bad video shouldn't abandon the rest of the run — it stays unprocessed
+  // and gets picked up next time.
+  try {
+    if (text) {
+      const wordCounts = processWords(text);
 
-    await convexMutation("vocab:ingestTranscript", {
-      videoId: video.videoId,
-      text,
-      status: "success",
-      wordCounts,
-    });
+      await convexMutation("vocab:ingestTranscript", {
+        videoId: video.videoId,
+        text,
+        status: "success",
+        wordCounts,
+      });
 
+      console.log(
+        `${progress} ✓ "${video.title}" (${wordCounts.length} words)`,
+      );
+      success++;
+    } else {
+      await convexMutation("vocab:ingestTranscript", {
+        videoId: video.videoId,
+        status: "no_captions",
+      });
+      console.log(`${progress} ✗ "${video.title}" (no captions)`);
+      noCaption++;
+    }
+  } catch (err) {
     console.log(
-      `${progress} ✓ "${video.title}" (${wordCounts.length} words)`,
+      `${progress} ! "${video.title}" — ${err instanceof Error ? err.message : err}`,
     );
-    success++;
-  } else {
-    await convexMutation("vocab:ingestTranscript", {
-      videoId: video.videoId,
-      status: "no_captions",
-    });
-    console.log(`${progress} ✗ "${video.title}" (no captions)`);
-    noCaption++;
+    failed++;
   }
 
   // Small delay to be nice to YouTube
@@ -234,4 +263,5 @@ console.log(`
 Done!
   ✓ ${success} transcripts fetched
   ✗ ${noCaption} no captions
+  ! ${failed} errored (will retry next run)
 `);

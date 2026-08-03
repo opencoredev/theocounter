@@ -25,6 +25,7 @@ function HomePage() {
   const droughts = useQuery(api.videos.getDroughts);
   const viewerCount = useQuery(api.presence.getViewerCount);
   const latestVideos = useQuery(api.videos.getLatestVideos);
+  const latestShorts = useQuery(api.videos.getLatestShorts, {});
   const [showCelebration, setShowCelebration] = useState(false);
   const prevVideoIdRef = useRef<string | undefined>(undefined);
 
@@ -107,6 +108,34 @@ function HomePage() {
                 />
                 <p className="text-xs font-mono text-white/40 px-3 py-2 truncate">
                   {video.title}
+                </p>
+              </a>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {latestShorts && latestShorts.length > 0 && (
+        <div className="w-full max-w-2xl mx-auto pb-8">
+          <p className="text-[10px] font-mono uppercase tracking-[0.2em] text-white/25 mb-3">
+            Shorts — don&rsquo;t count
+          </p>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            {latestShorts.map((short) => (
+              <a
+                key={short._id}
+                href={`https://youtube.com/shorts/${short.videoId}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="border border-white/[0.05] rounded-xl overflow-hidden hover:border-white/10 transition-colors flex flex-col"
+              >
+                <img
+                  src={short.thumbnailUrl}
+                  alt={short.title}
+                  className="aspect-[9/16] object-cover w-full"
+                />
+                <p className="text-xs font-mono text-white/40 px-3 py-2 truncate">
+                  {short.title}
                 </p>
               </a>
             ))}
