@@ -73,6 +73,47 @@ export const insertVideo = internalMutation({
       }
       return;
     }
+    // Read neighbors before inserting. An equal timestamp sorts before the
+    // new row by creation time, just as it does in rebuildDroughts.
+    if (args.kind !== "short") {
+      const previous = await ctx.db
+        .query("videos")
+        .withIndex("by_publishedAt", (q) => q.lte("publishedAt", args.publishedAt))
+        .filter((q) => q.neq(q.field("kind"), "short"))
+        .order("desc")
+        .first();
+      const next = await ctx.db
+        .query("videos")
+        .withIndex("by_publishedAt", (q) => q.gt("publishedAt", args.publishedAt))
+        .filter((q) => q.neq(q.field("kind"), "short"))
+        .first();
+
+      if (previous) {
+        await ctx.db.insert("droughts", {
+          startVideoId: previous.videoId,
+          endVideoId: args.videoId,
+          startTime: previous.publishedAt,
+          endTime: args.publishedAt,
+          durationMs: args.publishedAt - previous.publishedAt,
+        });
+      }
+      if (next) {
+        const spanning = await ctx.db
+          .query("droughts")
+          .withIndex("by_endVideoId", (q) => q.eq("endVideoId", next.videoId))
+          .first();
+        const interval = {
+          startVideoId: args.videoId,
+          endVideoId: next.videoId,
+          startTime: args.publishedAt,
+          endTime: next.publishedAt,
+          durationMs: next.publishedAt - args.publishedAt,
+        };
+        if (spanning) await ctx.db.patch(spanning._id, interval);
+        else await ctx.db.insert("droughts", interval);
+      }
+    }
+
     await ctx.db.insert("videos", {
       ...args,
       kind: args.kind ?? "long",
