@@ -61,21 +61,6 @@ export const checkForNewVideo = internalAction({
 
     for (const video of newVideos) {
       await ctx.runMutation(internal.videos.insertVideo, video);
-
-      // Shorts don't reset the counter, so they don't bound a drought either.
-      if (video.kind !== "long") continue;
-
-      const prev = await ctx.runQuery(internal.videos.getPreviousLongVideo, {
-        publishedAt: video.publishedAt,
-      });
-      if (prev) {
-        await ctx.runMutation(internal.videos.insertDrought, {
-          startVideoId: prev.videoId,
-          endVideoId: video.videoId,
-          startTime: prev.publishedAt,
-          endTime: video.publishedAt,
-        });
-      }
     }
 
     const newLongForm = newVideos.filter((video) => video.kind === "long");
